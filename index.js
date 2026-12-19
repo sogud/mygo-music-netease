@@ -794,27 +794,47 @@ export async function comments({ trackId, offset = 0 }) {
     if (capturedEpoch !== epoch || activeSession !== session) throw new Error("账号状态已改变，请重试");
     const items = (hot.hotComments || []).slice().sort((a, b) => (b.likedCount || 0) - (a.likedCount || 0)).slice(0, 20);
     const unique = new Map(items.map(item => [String(item.commentId), item]));
-    commentSnapshot = { thread: identity.thread, session: activeSession, epoch, items: [...unique.values()], seen: new Set(unique.keys()), cursor: 0, more: true, total: 0 };
+    commentSnapshot = {
+      thread: identity.thread, session: activeSession, epoch,
+      items: [...unique.values()], seen: new Set(unique.keys()),
+      cursor: 0, beforeTime: 0, lastTime: 0, more: true, total: 0,
+    };
   }
   const state = commentSnapshot;
   // Host offsets count displayed comments, not raw chronological records.
   // Retain both cursors so overlap with hot comments never skips a record.
+  // NetEase caps offset-only pagination at 1000; switch to beforeTime once
+  // the raw offset reaches that window so long threads keep loading.
   const pending = (state.pending || Promise.resolve()).catch(() => {}).then(async () => {
     let stagnantPages = 0;
     for (let pages = 0; state.items.length < offset + PAGE_SIZE && state.more; pages++) {
       if (pages >= 50) throw new Error("评论分页过多，请重新打开评论后重试");
-      const data = await request(`/api/v1/resource/comments/${identity.thread}`, {
-        limit: PAGE_SIZE, offset: state.cursor,
-      }, { session: activeSession, keepSession: true });
+      const useBeforeTime = state.beforeTime > 0 || (state.cursor >= 990 && state.lastTime > 0);
+      const params = useBeforeTime
+        ? { limit: PAGE_SIZE, offset: 0, beforeTime: state.beforeTime || state.lastTime }
+        : { limit: PAGE_SIZE, offset: state.cursor };
+      const data = await request(`/api/v1/resource/comments/${identity.thread}`, params, {
+        session: activeSession, keepSession: true,
+      });
       if (!Array.isArray(data.comments) || (data.more && !data.comments.length)) throw new Error("网易云未返回完整的评论列表");
       const previousSize = state.items.length;
+      let oldestTime = 0;
       for (const item of data.comments) {
         const id = String(item.commentId);
         if (!state.seen.has(id)) { state.seen.add(id); state.items.push(item); }
+        const time = Number(item?.time);
+        if (Number.isSafeInteger(time) && time > 0) {
+          oldestTime = oldestTime ? Math.min(oldestTime, time) : time;
+        }
       }
       stagnantPages = state.items.length === previousSize ? stagnantPages + 1 : 0;
       if (data.more && stagnantPages >= 2) throw new Error("网易云未返回完整的评论列表，请稍后重试");
-      state.cursor += data.comments.length;
+      if (useBeforeTime) {
+        if (oldestTime > 0) state.beforeTime = oldestTime;
+      } else {
+        state.cursor += data.comments.length;
+      }
+      if (oldestTime > 0) state.lastTime = oldestTime;
       state.more = !!data.more;
       state.total = data.total || state.items.length;
     }

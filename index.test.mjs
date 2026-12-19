@@ -885,3 +885,56 @@ test("hot comment HTTP 503 degrades to chronological results, unlike HTTP 429", 
     }
   }
 });
+
+test("comments switch to beforeTime pagination before NetEase's offset 1000 cap and retry safely", async () => {
+  const total = 1080;
+  const baseTime = 1800000000000;
+  const all = Array.from({ length: total }, (_, i) => ({
+    commentId: i + 1,
+    content: `C${i + 1}`,
+    time: baseTime - i * 1000,
+    user: { nickname: `U${i + 1}` },
+  }));
+  let failedOnce = false;
+  const calls = [];
+  const { plugin } = await setup(async (url) => {
+    if (url.includes("/hotcomments/")) return response({ code: 200, hotComments: [] });
+    const parsed = new URL(url);
+    const offset = Number(parsed.searchParams.get("offset") || 0);
+    const beforeTime = Number(parsed.searchParams.get("beforeTime") || 0);
+    calls.push({ offset, beforeTime });
+    if (beforeTime > 0) {
+      if (calls.filter(c => c.beforeTime > 0).length === 2 && !failedOnce) {
+        failedOnce = true;
+        throw new Error("synthetic transient error");
+      }
+      // Mirror NetEase: when beforeTime > 0, offset is ignored and items strictly older than beforeTime are returned.
+      const older = all.filter(item => item.time < beforeTime);
+      const slice = older.slice(0, 30);
+      return response({ code: 200, comments: slice, total, more: older.length > 30 });
+    }
+    // Mirror NetEase: offset-only pagination stops returning items past offset 1000.
+    if (offset > 1000) return response({ code: 200, comments: [], total, more: false });
+    const slice = all.slice(offset, offset + 30);
+    return response({ code: 200, comments: slice, total, more: offset + 30 < total });
+  });
+
+  const collected = [];
+  for (let offset = 0; offset < total; offset += 30) {
+    let page;
+    try {
+      page = await plugin.comments({ trackId: "1", offset });
+    } catch {
+      page = await plugin.comments({ trackId: "1", offset });
+    }
+    collected.push(...page.comments);
+    assert.equal(page.more, offset + 30 < total, `offset=${offset}`);
+  }
+  assert.equal(collected.length, total);
+  assert.deepEqual(collected.map(c => c.id), all.map(c => String(c.commentId)));
+  assert.ok(calls.every(c => c.offset <= 1000));
+  const btCalls = calls.filter(c => c.beforeTime > 0);
+  assert.equal(btCalls.length, 4); // 990, 1020 (failed), 1020 (retried), 1050
+  assert.equal(btCalls[1].beforeTime, btCalls[2].beforeTime);
+  assert.ok(btCalls.every(c => c.offset === 0));
+});
