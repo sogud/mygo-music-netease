@@ -885,3 +885,201 @@ test("hot comment HTTP 503 degrades to chronological results, unlike HTTP 429", 
     }
   }
 });
+
+test("signed-in home loads personalized playlists, radar, tracks, recent playlists and dynamic cards", async () => {
+  const watermarkCover = "http://p1.music.126.net/radar.jpg?imageView=1&thumbnail=800y800%7Cwatermark&type=1";
+  let seenBatchForm = null;
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("/api/v1/discovery/recommend/resource")) {
+      return response({
+        code: 200,
+        recommend: [
+          { id: 3136952023, name: "私人雷达", picUrl: "http://p1.music.126.net/radar.jpg" },
+          { id: 6725424330, name: "电子合成器浪潮", picUrl: "http://p1.music.126.net/synth.jpg", copywriter: "最近常听" },
+        ],
+      });
+    }
+    if (url.includes("/api/batch")) {
+      seenBatchForm = new URLSearchParams(init.body);
+      return response({
+        code: 200,
+        "/api/pc/customize/block/page": {
+          code: 200,
+          data: {
+            blocks: [{
+              code: "CUSTOMIZE_PLAYLIST_MGC",
+              uiElement: { mainTitle: { title: "测试用户的雷达歌单" } },
+              creatives: [{
+                uiElement: { mainTitle: { title: "日系私人雷达" }, images: [{ imageUrl: watermarkCover }] },
+                resources: [{ resourceId: "2829896389" }],
+              }],
+            }],
+          },
+        },
+        "/api/homepage/block/page": {
+          code: 200,
+          data: {
+            blocks: [
+              {
+                blockCode: "HOMEPAGE_BLOCK_STYLE_RCMD",
+                uiElement: { subTitle: { title: "不可错过的精选ACG" } },
+                creatives: [{
+                  resources: [{
+                    resourceExtInfo: {
+                      songData: { id: 3457169400, name: "City Blue", artists: [{ id: 1, name: "Mili" }], album: { id: 2, name: "City Blue", picUrl: "http://p2.music.126.net/city.jpg" }, duration: 210000 },
+                      songPrivilege: { id: 3457169400, st: 0, pl: 320000 },
+                    },
+                  }],
+                }],
+              },
+              {
+                blockCode: "HOMEPAGE_BLOCK_RED_SIMILAR_SONG",
+                uiElement: { subTitle: { title: "根据你喜爱的歌曲推荐" } },
+                creatives: [{
+                  resources: [{
+                    resourceExtInfo: {
+                      songData: { id: 496902086, name: "君の銀の庭", artists: [{ id: 3, name: "Kalafina" }], album: { id: 4, name: "Album" }, duration: 300000 },
+                      songPrivilege: { id: 496902086, st: 0, pl: 0 },
+                    },
+                  }],
+                }],
+              },
+            ],
+          },
+        },
+        "/api/pc/daily/rcmd/block": {
+          code: 200,
+          data: {
+            items: [
+              { moduleType: "daily_song_rec", title: "每日推荐 | 从「少女人形の見た夢」听起", coverUrl: "http://p1.music.126.net/daily.jpg" },
+              { moduleType: "radar", title: "今天《道》爱不释耳", coverUrl: watermarkCover },
+            ],
+          },
+        },
+        "/api/pc/recent/listen/list": {
+          code: 200,
+          data: {
+            title: "最近常听",
+            resources: [
+              { resourceId: 246037645, resourceType: "album", title: "夏／狂热", coverUrlList: ["http://p1.music.126.net/album.jpg"] },
+              { resourceId: 2953138257, resourceType: "list", title: "红心歌单", tag: "歌单", coverUrlList: ["http://p1.music.126.net/heart.jpg"] },
+            ],
+          },
+        },
+      });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  }, { cookies: { MUSIC_U: "synthetic-session" }, profile: { id: "8", name: "Fixture" } });
+
+  const page = await plugin.home();
+  assert.ok(seenBatchForm);
+  const dailyArg = JSON.parse(seenBatchForm.get("/api/pc/daily/rcmd/block"));
+  assert.match(dailyArg.clientTime, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+
+  const forYou = page.sections.find(s => s.title === "为你推荐");
+  assert.equal(forYou.links[0].subtitle, "每日推荐 | 从「少女人形の見た夢」听起");
+  assert.equal(forYou.links[1].subtitle, "今天《道》爱不释耳");
+  assert.equal(new URL(forYou.links[1].imageUrl).pathname, "/radar.jpg");
+  assert.equal(new URL(forYou.links[1].imageUrl).searchParams.get("param"), "{size}y{size}");
+  assert.equal(new URL(forYou.links[1].imageUrl).searchParams.has("imageView"), false);
+  assert.equal(new URL(forYou.links[1].imageUrl).searchParams.has("watermark"), false);
+  assert.ok(forYou.links.some(l => l.page === "daily:categories"));
+
+  const rcmd = page.sections.find(s => s.title === "推荐歌单");
+  assert.deepEqual(rcmd.playlists.map(p => p.id), ["6725424330"]);
+  assert.equal(rcmd.playlists[0].description, "最近常听");
+  assert.equal(rcmd.morePage, "recommendations");
+
+  const radar = page.sections.find(s => s.title === "测试用户的雷达歌单");
+  assert.deepEqual(radar.playlists.map(p => p.id), ["2829896389"]);
+  assert.equal(new URL(radar.playlists[0].imageUrl).pathname, "/radar.jpg");
+  assert.equal(new URL(radar.playlists[0].imageUrl).searchParams.get("param"), "{size}y{size}");
+  assert.equal(new URL(radar.playlists[0].imageUrl).searchParams.has("imageView"), false);
+
+  const recent = page.sections.find(s => s.title === "最近常听");
+  assert.deepEqual(recent.playlists.map(p => p.id), ["2953138257"]);
+
+  const style = page.sections.find(s => s.title === "不可错过的精选ACG");
+  assert.deepEqual(style.tracks.map(t => [t.id, t.unavailable]), [["3457169400", false]]);
+
+  const similar = page.sections.find(s => s.title === "根据你喜爱的歌曲推荐");
+  assert.deepEqual(similar.tracks.map(t => [t.id, t.unavailable]), [["496902086", true]]);
+});
+
+test("signed-in home falls back cleanly on transient recommend errors and rejects sign-out mid-flight", async () => {
+  const { plugin } = await setup(async (url) => {
+    if (url.includes("/api/v1/discovery/recommend/resource")) return { ok: false, status: 500 };
+    if (url.includes("/api/batch")) {
+      return response({
+        code: 200,
+        "/api/homepage/block/page": {
+          code: 200,
+          data: {
+            blocks: [{
+              blockCode: "HOMEPAGE_BLOCK_PLAYLIST_RCMD",
+              creatives: [{
+                uiElement: { mainTitle: { title: "备选个性化歌单" }, image: { imageUrl: "http://p1.music.126.net/fb.jpg" } },
+                resources: [{ resourceId: "5239031402" }],
+              }],
+            }],
+          },
+        },
+      });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  }, { cookies: { MUSIC_U: "synthetic-session" }, profile: null });
+
+  const page = await plugin.home();
+  const rcmd = page.sections.find(s => s.title === "推荐歌单");
+  assert.deepEqual(rcmd.playlists.map(p => p.id), ["5239031402"]);
+
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const { plugin: racing } = await setup(async () => {
+    await gate;
+    return response({ code: 200, recommend: [{ id: 1, name: "Stale" }] });
+  }, { cookies: { MUSIC_U: "synthetic-session" }, profile: null });
+  const pending = racing.home();
+  racing.signOut();
+  release();
+  await assert.rejects(pending, /账号状态已改变/);
+});
+
+test("category daily recommendations require login and map tags to tracks", async () => {
+  const { plugin: guest } = await setup(async () => { throw new Error("unexpected guest request"); });
+  await assert.rejects(guest.browse({ page: "daily:categories" }), { code: "signIn" });
+  await assert.rejects(guest.browse({ page: "daily:tag:10015" }), { code: "signIn" });
+
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("account/get")) return response({ code: 200, profile: { userId: 8, nickname: "Fixture" } });
+    if (url.includes("/api/homepage/daily/song/config/get")) {
+      return response({
+        code: 200,
+        data: {
+          categorys: [{ categoryId: 1000, categoryName: "曲风", tagVOList: [{ tagId: 10015, tagName: "二次元" }] }],
+        },
+      });
+    }
+    if (url.includes("/api/homepage/category/daily/song/list")) {
+      assert.equal(new URL(url).searchParams.get("tagId"), "10015");
+      return response({
+        code: 200,
+        data: {
+          dailySongs: [song(2), song(1)],
+          tags: { categoryId: 1000, categoryName: "曲风", tagVOList: [{ tagId: 10015, tagName: "二次元" }] },
+        },
+      });
+    }
+    const { path } = decode(init.body);
+    assert.equal(path, "/api/v3/song/detail");
+    return response({ code: 200, songs: [song(1), song(2)], privileges: [{ id: 1, st: 0, pl: 320000 }, { id: 2, st: 0, pl: 320000 }] });
+  }, { cookies: { MUSIC_U: "synthetic-session" }, profile: null });
+
+  const categories = await plugin.browse({ page: "daily:categories" });
+  assert.equal(categories.sections[0].title, "曲风");
+  assert.deepEqual(categories.sections[0].links[0], { title: "二次元", subtitle: "曲风日推", page: "daily:tag:10015" });
+
+  const tagPage = await plugin.browse({ page: "daily:tag:10015" });
+  assert.equal(tagPage.title, "二次元 · 分类日推");
+  assert.deepEqual(tagPage.sections[0].tracks.map(t => t.id), ["2", "1"]);
+});
