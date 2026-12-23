@@ -21,6 +21,9 @@ const EAPI_CLIENT = {
 const EAPI_UA = `Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/${EAPI_CLIENT.appver}`;
 const PAGE_SIZE = 30;
 const PLAYLIST_LIMIT = 1000;
+const RECENT_LIMIT = 100;
+const RECENT_BUCKETS = 5;
+const KNOWN_TRACK_LIMIT = 500;
 const PRIVATE_RADAR = "3136952023";
 const COOKIE_NAMES = ["MUSIC_U", "__csrf", "NMTID"];
 
@@ -32,6 +35,9 @@ let profileCheckedAt = 0;
 let likedCache = null;
 let likedRevision = 0;
 const pendingStreams = new Map();
+const knownTracks = new Map();
+const committedPlaySeq = new Map();
+let playSequence = 0;
 let discoveryCovers = null;
 let heartState = null;
 let pendingHeart = null;
@@ -125,6 +131,8 @@ function clearSession() {
   profileCheckedAt = 0;
   likedCache = null;
   pendingStreams.clear();
+  knownTracks.clear();
+  committedPlaySeq.clear();
   heartState = null;
   pendingHeart = null;
   host.storage.remove("session");
@@ -246,15 +254,25 @@ function toAlbum(album = {}) {
   };
 }
 
+function rememberKnownTrack(track) {
+  if (!track?.id || !track.name || (track.unavailable && track.name === "歌曲暂不可用")) return track;
+  knownTracks.delete(track.id);
+  knownTracks.set(track.id, { ...track });
+  if (knownTracks.size > KNOWN_TRACK_LIMIT) {
+    knownTracks.delete(knownTracks.keys().next().value);
+  }
+  return track;
+}
+
 function toTrack(track) {
   const privilege = track.privilege;
-  return {
+  return rememberKnownTrack({
     id: String(track.id), name: track.name || "",
     artists: (track.ar || track.artists || []).map(toArtist),
     album: toAlbum(track.al || track.album), duration: track.dt || track.duration || 0,
     url: `${SITE}/song?id=${track.id}`,
     unavailable: privilege ? privilege.st < 0 || privilege.pl <= 0 : track.fee === 1 || track.fee === 4,
-  };
+  });
 }
 
 function toPlaylist(playlist) {
@@ -280,7 +298,7 @@ function toEpisode(program, show) {
   const programID = idOf(program.id);
   const audioID = program.mainSong?.id ? idOf(program.mainSong.id) : null;
   const published = new Date(Number(program.createTime));
-  return {
+  return rememberKnownTrack({
     // Keep the program ID for comments and the audio ID for playback. Missing
     // audio stays visible so the host's next offset still counts this episode.
     id: `program:${programID}${audioID ? ":" + audioID : ""}`,
@@ -291,7 +309,7 @@ function toEpisode(program, show) {
     description: program.description || "",
     published: published.getTime() > 0 ? published.toISOString().slice(0, 10) : "",
     url: `${SITE}/program?id=${programID}`, unavailable: !audioID,
-  };
+  });
 }
 
 function trackIdentity(value) {
@@ -394,6 +412,8 @@ export async function signIn() {
       // Reject requests started against the previous account during QR login.
       epoch++;
       pendingStreams.clear();
+      knownTracks.clear();
+      committedPlaySeq.clear();
       heartState = null;
       pendingHeart = null;
       profileCheckedAt = Date.now();
@@ -461,6 +481,7 @@ export async function home() {
     title: "发现音乐", subtitle: "网易云音乐 · 发现喜欢的音乐",
     sections: [
       { title: "我的音乐", links: [
+        { title: "最近播放", subtitle: "播放历史记录", page: "recent" },
         { title: "最近一周", subtitle: "听歌排行", page: "record:week" },
         { title: "所有时间", subtitle: "听歌排行", page: "record:all" },
         { title: "音乐云盘", subtitle: "我的云盘歌曲", page: "cloud:0" },
@@ -476,7 +497,152 @@ export async function home() {
   };
 }
 
+function readHistoryStore() {
+  const raw = host.storage.get("playHistory");
+  if (!raw || typeof raw !== "object" || typeof raw.buckets !== "object" || Array.isArray(raw.buckets)) {
+    return { buckets: {}, order: [] };
+  }
+  const buckets = {};
+  const order = Array.isArray(raw.order) ? raw.order.filter(key => typeof key === "string") : Object.keys(raw.buckets);
+  for (const key of order) {
+    const list = raw.buckets[key];
+    if (!Array.isArray(list)) continue;
+    buckets[key] = list.filter(item => item && typeof item === "object" && typeof item.id === "string" && item.id).slice(0, RECENT_LIMIT);
+  }
+  return { buckets, order: Object.keys(buckets) };
+}
+
+function readLocalRecent(bucketKey) {
+  return readHistoryStore().buckets[bucketKey] || [];
+}
+
+function saveLocalRecent(bucketKey, track, seq) {
+  const store = readHistoryStore();
+  const existing = (store.buckets[bucketKey] || []).filter(item => item.id !== track.id);
+  const entry = { ...track, unavailable: false };
+  // Preserve chronological playback order even when an earlier async lookup
+  // finishes after a newer track was already recorded.
+  let insertAt = existing.findIndex(item => (committedPlaySeq.get(item.id) || 0) < seq);
+  if (insertAt < 0) insertAt = existing.length;
+  existing.splice(insertAt, 0, entry);
+  committedPlaySeq.delete(track.id);
+  committedPlaySeq.set(track.id, seq);
+  if (committedPlaySeq.size > KNOWN_TRACK_LIMIT) {
+    committedPlaySeq.delete(committedPlaySeq.keys().next().value);
+  }
+  store.buckets[bucketKey] = existing.slice(0, RECENT_LIMIT);
+  store.order = [bucketKey, ...store.order.filter(key => key !== bucketKey)].slice(0, RECENT_BUCKETS);
+  const trimmed = {};
+  for (const key of store.order) {
+    if (store.buckets[key]) trimmed[key] = store.buckets[key];
+  }
+  host.storage.set("playHistory", { buckets: trimmed, order: store.order });
+}
+
+function mergeRecentTracks(localTracks, remoteTracks, limit) {
+  const remoteByID = new Map(remoteTracks.map(track => [track.id, track]));
+  const seen = new Set();
+  const merged = [];
+  for (const track of localTracks) {
+    if (!track?.id || seen.has(track.id)) continue;
+    seen.add(track.id);
+    // Keep the local playback recency while refreshing public track metadata
+    // when the remote list carries the same track.
+    merged.push(remoteByID.get(track.id) || track);
+    if (merged.length >= limit) return merged;
+  }
+  for (const track of remoteTracks) {
+    if (!track?.id || seen.has(track.id)) continue;
+    seen.add(track.id);
+    merged.push(track);
+    if (merged.length >= limit) return merged;
+  }
+  return merged;
+}
+
+async function resolveHistoryBucket(activeSession, generation) {
+  if (!activeSession.cookies.MUSIC_U) return "guest";
+  const profile = activeSession.profile?.id ? activeSession.profile : await account();
+  if (!profile?.id) return null;
+  checkAccountSession(activeSession, generation);
+  return `user:${profile.id}`;
+}
+
+export async function played({ id }) {
+  const identity = trackIdentity(id);
+  const normalizedID = identity.program ? `program:${identity.program}${identity.audio ? ":" + identity.audio : ""}` : identity.audio;
+  const activeSession = currentSession();
+  const generation = epoch;
+  const seq = ++playSequence;
+  const bucketKey = await resolveHistoryBucket(activeSession, generation);
+  if (!bucketKey) return;
+  let track = knownTracks.get(normalizedID) || knownTracks.get(String(id));
+  if (!track) {
+    if (identity.program) {
+      const data = await request("/api/dj/program/detail", { id: identity.program }, {
+        session: activeSession, keepSession: true,
+      });
+      checkAccountSession(activeSession, generation);
+      if (data.program?.radio && data.program?.mainSong) {
+        track = toEpisode(data.program, data.program.radio);
+      }
+    } else {
+      const [detail] = await songDetails([identity.audio], [], {
+        session: activeSession, keepSession: true,
+      });
+      checkAccountSession(activeSession, generation);
+      if (detail && !(detail.name === "歌曲暂不可用" && detail.privilege?.st === -1 && detail.privilege?.pl === 0)) {
+        track = toTrack(detail);
+      }
+    }
+  }
+  if (!track || generation !== epoch || activeSession !== session) return;
+  saveLocalRecent(bucketKey, track, seq);
+}
+
+export async function recent() {
+  const activeSession = currentSession();
+  const generation = epoch;
+  const bucketKey = await resolveHistoryBucket(activeSession, generation);
+  if (!bucketKey) return [];
+  const localTracks = readLocalRecent(bucketKey);
+  if (bucketKey === "guest") return localTracks;
+  let data;
+  try {
+    data = await eapi("/api/play-record/song/list", { limit: RECENT_LIMIT }, {
+      session: activeSession, keepSession: true,
+    });
+    checkAccountSession(activeSession, generation);
+    const rows = data.data?.list;
+    if (!Array.isArray(rows)) throw new Error("网易云未返回有效的最近播放列表");
+    const rawSongs = rows.slice(0, RECENT_LIMIT)
+      .map(row => row?.data)
+      .filter(song => song && /^\d+$/.test(String(song.id)) && Number.isSafeInteger(Number(song.id)) && Number(song.id) > 0);
+    const remoteTracks = rawSongs.length
+      ? (await songDetails(rawSongs.map(song => song.id), rawSongs, { session: activeSession, keepSession: true })).map(toTrack)
+      : [];
+    checkAccountSession(activeSession, generation);
+    return mergeRecentTracks(localTracks, remoteTracks, RECENT_LIMIT);
+  } catch (error) {
+    if (error.code === "signIn" || activeSession !== session || generation !== epoch) throw error;
+    if (localTracks.length > 0) return localTracks;
+    throw error;
+  }
+}
+
 export async function browse({ page }) {
+  if (page === "recent") {
+    const tracks = await recent();
+    const signedIn = !!currentSession().cookies.MUSIC_U;
+    return {
+      title: "最近播放",
+      subtitle: signedIn ? "本机播放记录与网易云最近播放" : "本机播放记录",
+      sections: [{
+        tracks,
+        empty: signedIn ? "暂无播放记录" : "暂无播放记录，播放歌曲后会记录在这里；登录后可同步网易云最近播放",
+      }],
+    };
+  }
   if (/^cloud:\d+$/.test(page)) {
     await requireAccount();
     const offset = pageOffset(Number(page.slice(6)));
@@ -487,7 +653,7 @@ export async function browse({ page }) {
       const song = item.simpleSong || {};
       const track = toTrack({ ...song, id: item.songId, name: item.songName || song.name });
       if (!song.privilege) track.unavailable = false; // Stream still enforces access/trial checks.
-      return track;
+      return rememberKnownTrack(track);
     });
     if (data.hasMore && !tracks.length) throw new Error("网易云未返回完整的云盘列表");
     return { title: "音乐云盘", sections: [{ tracks, empty: "云盘暂无歌曲", morePage: data.hasMore ? `cloud:${offset + tracks.length}` : "" }] };

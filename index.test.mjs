@@ -885,3 +885,212 @@ test("hot comment HTTP 503 degrades to chronological results, unlike HTTP 429", 
     }
   }
 });
+
+// Local playback history records songs without login, deduplicates to the top,
+// reuses recently loaded metadata, and persists across plugin restarts.
+test("guest play history records, deduplicates, caps at 100, and exposes recent page", async () => {
+  let detailCalls = 0;
+  const { plugin, storage } = await setup(async (url, init) => {
+    if (url.includes("cloudsearch")) return response({ code: 200, result: { songs: [song(10)], songCount: 1 } });
+    if (url.includes("personalized/playlist")) return response({ code: 200, result: [] });
+    if (url.includes("song/detail")) {
+      detailCalls++;
+      const ids = JSON.parse(decode(init.body).data.c).map(item => item.id);
+      return response({
+        code: 200,
+        songs: ids.map(id => ({ ...song(id), fee: 0 })),
+        privileges: ids.map(id => ({ id, st: 0, pl: 320000 })),
+      });
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  });
+  const home = await plugin.home();
+  assert.ok(home.sections.some(section => section.links?.some(link => link.page === "recent")));
+  // Searching populates knownTracks so played("10") needs no extra detail call.
+  await plugin.search({ query: "ten", kind: "tracks" });
+  const beforeCachedPlay = detailCalls;
+  await plugin.played({ id: "10" });
+  assert.equal(detailCalls, beforeCachedPlay);
+  // Cold track ID falls back to song/detail, then replaying moves 10 back to the top.
+  await plugin.played({ id: "20" });
+  assert.equal(detailCalls, beforeCachedPlay + 1);
+  await plugin.played({ id: "10" });
+  assert.deepEqual((await plugin.recent()).map(t => t.id), ["10", "20"]);
+  const page = await plugin.browse({ page: "recent" });
+  assert.equal(page.title, "最近播放");
+  assert.deepEqual(page.sections[0].tracks.map(t => t.id), ["10", "20"]);
+
+  // Persisted history survives a fresh module instance and caps at 100 entries.
+  const persisted = storage.get("playHistory");
+  persisted.buckets.guest = Array.from({ length: 105 }, (_, i) => ({ id: String(i + 1), name: `T${i + 1}` }));
+  const restarted = await setup(async () => { throw new Error("unexpected guest fetch"); });
+  host.storage.set("playHistory", persisted);
+  const restoredList = await restarted.plugin.recent();
+  assert.equal(restoredList.length, 100);
+  assert.equal(restoredList[0].id, "1");
+});
+
+// Podcast episodes and private cloud tracks can be recorded in play history
+// without losing metadata or querying the public song catalogue unnecessarily.
+test("play history supports podcast episodes and private cloud tracks", async () => {
+  let detailCalls = 0;
+  const { plugin } = await setup(async (url) => {
+    if (url.includes("account/get")) return response({ code: 200, profile: { userId: 8, nickname: "Fixture" } });
+    if (url.includes("cloud/get")) {
+      return response({
+        code: 200, hasMore: false,
+        data: [{ songId: 777, songName: "Private Demo", simpleSong: { id: 777, name: "Private Demo", dt: 123000 } }],
+      });
+    }
+    if (url.includes("dj/program/detail")) {
+      return response({
+        code: 200,
+        program: { id: 55, name: "Episode 55", duration: 60000, mainSong: { id: 5501 }, radio: { id: 9, name: "Radio 9", dj: { nickname: "Host" } } },
+      });
+    }
+    if (url.includes("play-record/song/list")) return response({ code: 200, data: { list: [] } });
+    if (url.includes("song/detail")) { detailCalls++; return response({ code: 200, songs: [], privileges: [] }); }
+    throw new Error(`unexpected fetch: ${url}`);
+  }, { cookies: { MUSIC_U: "synthetic-session" }, profile: null });
+
+  await plugin.browse({ page: "cloud:0" });
+  await plugin.played({ id: "777" });
+  assert.equal(detailCalls, 0);
+  await plugin.played({ id: "program:55:5501" });
+  const list = await plugin.recent();
+  assert.deepEqual(list.map(t => [t.id, t.name, t.unavailable]), [
+    ["program:55:5501", "Episode 55", false],
+    ["777", "Private Demo", false],
+  ]);
+});
+
+// Signed-in recent() merges local playback first with NetEase's remote recent
+// history, refreshes overlapping public metadata, and isolates accounts.
+test("signed-in recent merges remote play history, refreshes overlap, and isolates accounts", async () => {
+  const { plugin, storage } = await setup(async (url, init) => {
+    if (url.includes("account/get")) {
+      const uid = init.headers.Cookie.includes("session-b") ? 9 : 8;
+      return response({ code: 200, profile: { userId: uid, nickname: `User ${uid}` } });
+    }
+    if (url.includes("play-record/song/list")) {
+      const payload = decode(init.body);
+      assert.equal(payload.path, "/api/play-record/song/list");
+      assert.equal(payload.data.limit, 100);
+      return response({
+        code: 200,
+        data: { list: [{ data: song(2) }, { data: song(3) }, { data: { id: 1, name: "Song 1 Fresh" } }] },
+      });
+    }
+    if (url.includes("song/detail")) {
+      const ids = JSON.parse(decode(init.body).data.c).map(item => item.id);
+      return response({
+        code: 200,
+        songs: ids.map(id => ({ ...song(id), name: id === 1 ? "Song 1 Fresh" : `Song ${id}` })),
+        privileges: ids.map(id => ({ id, st: 0, pl: id === 3 ? 0 : 320000 })),
+      });
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  }, { cookies: { MUSIC_U: "session-a" }, profile: { id: "8", name: "User 8" } });
+
+  await plugin.played({ id: "1" });
+  const merged = await plugin.recent();
+  // Local track 1 stays first, with refreshed remote name; remote 2 and 3 follow.
+  assert.deepEqual(merged.map(t => [t.id, t.name, t.unavailable]), [
+    ["1", "Song 1 Fresh", false],
+    ["2", "Song 2", false],
+    ["3", "Song 3", true],
+  ]);
+
+  // Signing out switches to the guest bucket without exposing account 8's history.
+  plugin.signOut();
+  assert.deepEqual(await plugin.recent(), []);
+  assert.ok(storage.get("playHistory").buckets["user:8"].length === 1);
+});
+
+// Remote recent outages degrade to local history when present, fail visibly
+// when empty, and never mask signIn errors or mid-flight account changes.
+test("recent degrades on transient remote error but propagates signIn and session changes", async () => {
+  // 1) Local history present + remote HTTP 503 -> degrade to local history.
+  const { plugin: withLocal } = await setup(async (url) => {
+    if (url.includes("play-record/song/list")) return { ok: false, status: 503 };
+    if (url.includes("song/detail")) {
+      return response({ code: 200, songs: [song(42)], privileges: [{ id: 42, st: 0, pl: 320000 }] });
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  }, { cookies: { MUSIC_U: "synthetic-session" }, profile: { id: "8", name: "Fixture" } });
+  await withLocal.played({ id: "42" });
+  assert.deepEqual((await withLocal.recent()).map(t => t.id), ["42"]);
+
+  // 2) No local history + remote HTTP 503 -> propagate error so UI offers retry.
+  const { plugin: emptyRemoteFail } = await setup(async (url) => {
+    if (url.includes("play-record/song/list")) return { ok: false, status: 503 };
+    throw new Error(`unexpected fetch: ${url}`);
+  }, { cookies: { MUSIC_U: "synthetic-session" }, profile: { id: "8", name: "Fixture" } });
+  await assert.rejects(emptyRemoteFail.recent(), /HTTP 503/);
+
+  // 3) Local history present + remote 301 signIn -> must still ask for sign-in.
+  const { plugin: expired } = await setup(async (url) => {
+    if (url.includes("play-record/song/list")) return response({ code: 301 });
+    if (url.includes("song/detail")) {
+      return response({ code: 200, songs: [song(42)], privileges: [{ id: 42, st: 0, pl: 320000 }] });
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  }, { cookies: { MUSIC_U: "synthetic-session" }, profile: { id: "8", name: "Fixture" } });
+  await expired.played({ id: "42" });
+  await assert.rejects(expired.recent(), { code: "signIn" });
+});
+
+// Out-of-order async played() lookups keep chronological order, ignore missing
+// tracks, and never write across a sign-out.
+test("played preserves chronological order on out-of-order lookups and guards signOut", async () => {
+  let releaseFirst, firstStarted;
+  const ready = new Promise(resolve => { firstStarted = resolve; });
+  const gate = new Promise(resolve => { releaseFirst = resolve; });
+  const { plugin, storage } = await setup(async (url, init) => {
+    if (url.includes("cloudsearch")) return response({ code: 200, result: { songs: [song(2)], songCount: 1 } });
+    if (url.includes("song/detail")) {
+      const ids = JSON.parse(decode(init.body).data.c).map(item => item.id);
+      if (ids[0] === 1) {
+        firstStarted();
+        await gate;
+      }
+      if (ids[0] === 999) return response({ code: 200, songs: [], privileges: [] });
+      return response({ code: 200, songs: ids.map(song), privileges: ids.map(id => ({ id, st: 0, pl: 320000 })) });
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  });
+  await plugin.search({ query: "two", kind: "tracks" });
+  const slowFirst = plugin.played({ id: "1" });
+  await ready;
+  await plugin.played({ id: "2" });
+  releaseFirst();
+  await slowFirst;
+  await plugin.played({ id: "999" });
+  assert.deepEqual((await plugin.recent()).map(t => t.id), ["2", "1"]);
+
+  // Malformed storage payload is safely ignored and replaced cleanly.
+  storage.set("playHistory", { buckets: { guest: [null, { bad: true }] }, order: "broken" });
+  assert.deepEqual(await plugin.recent(), []);
+});
+
+// A sign-out while played() is in flight must not record into the signed-out
+// or old user's history after completion.
+test("played in flight is discarded on signOut", async () => {
+  let release, started;
+  const ready = new Promise(resolve => { started = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  const { plugin, storage } = await setup(async (url) => {
+    if (url.includes("song/detail")) {
+      started();
+      await gate;
+      return response({ code: 200, songs: [song(7)], privileges: [{ id: 7, st: 0, pl: 320000 }] });
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  }, { cookies: { MUSIC_U: "synthetic-session" }, profile: { id: "8", name: "Fixture" } });
+  const inFlight = plugin.played({ id: "7" });
+  await ready;
+  plugin.signOut();
+  release();
+  await assert.rejects(inFlight, /账号状态已改变/);
+  assert.equal(storage.has("playHistory"), false);
+});

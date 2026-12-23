@@ -13,6 +13,7 @@
     { "title": "私人漫游", "builtin": "stations" },
     { "title": "排行榜", "page": "charts", "icon": "chart" },
     { "title": "我喜欢的音乐", "builtin": "liked" },
+    { "title": "最近播放", "page": "recent", "icon": "playlist" },
     { "title": "我的播客", "builtin": "shows" }
   ]
 }
