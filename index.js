@@ -881,6 +881,18 @@ function lyricAnswer(desktop, translation) {
   return { lines: alignTranslations(lines, desktop.ytlrc?.lyric || translation), lrc, translation };
 }
 
+function hasOnlineLyrics(answer, data) {
+  if (data.nolyric || data.uncollected) return false;
+  const text = answer.lines?.map(line => line.text).join("\n") || answer.lrc;
+  return text.replace(/\[[^\]]*\]/g, "").split(/\r?\n/).some(line =>
+    line.trim() && !/^(暂无歌词|无歌词|纯音乐(?:[，,]?请欣赏)?)$/.test(line.trim()));
+}
+
+function cloudLyricText(value) {
+  const text = typeof value === "string" ? value : value?.lyric;
+  return typeof text === "string" ? text : "";
+}
+
 export async function lyrics({ id }) {
   const identity = trackIdentity(id);
   if (identity.program) return { lrc: "", translation: "" };
@@ -894,15 +906,17 @@ export async function lyrics({ id }) {
   const fromDesktop = async (translation = "") => {
     const desktop = await eapi("/api/song/lyric/v1", params, options);
     checkSession();
-    return lyricAnswer(desktop, desktop.tlyric?.lyric || translation);
+    const answer = lyricAnswer(desktop, desktop.tlyric?.lyric || translation);
+    return { answer, available: hasOnlineLyrics(answer, desktop) };
   };
   // Prefer word timing when signed in, but retain web lyrics if the desktop
   // service fails. Authentication and account changes must still propagate.
   let desktopAnswer, desktopError;
   if (activeSession.cookies.MUSIC_U) {
     try {
-      desktopAnswer = await fromDesktop();
-      if (desktopAnswer.lines || desktopAnswer.lrc.trim()) return desktopAnswer;
+      const result = await fromDesktop();
+      desktopAnswer = result.answer;
+      if (result.available) return desktopAnswer;
     } catch (error) {
       if (error.code === "signIn") throw error;
       checkSession();
@@ -913,11 +927,29 @@ export async function lyrics({ id }) {
   checkSession();
   const lrc = data.lrc?.lyric || "";
   const translation = data.tlyric?.lyric || desktopAnswer?.translation || "";
-  if (lrc.trim()) return { lrc, translation };
+  const webAnswer = { lrc, translation };
+  if (hasOnlineLyrics(webAnswer, data)) return webAnswer;
+  const userId = activeSession.profile?.id;
+  if (activeSession.cookies.MUSIC_U && userId) {
+    try {
+      const cloud = await eapi("/api/cloud/lyric/get", {
+        userId, songId: identity.audio, lv: -1, kv: -1,
+      }, options);
+      checkSession();
+      const embedded = cloudLyricText(cloud.lrc);
+      if (embedded.trim()) return { lrc: embedded, translation: cloudLyricText(cloud.tlyric) };
+    } catch (error) {
+      // Catalogue tracks may have no cloud file. Preserve the online fallback.
+      if (error.code === "signIn") throw error;
+      checkSession();
+    }
+  }
+  if (lrc.trim()) return webAnswer;
   // Carry the web translation into the desktop fallback, even when the web
   // response has no original lyrics. Do not retry a failed desktop lookup.
   if (desktopError) throw desktopError;
-  if (!desktopAnswer) return fromDesktop(translation);
+  if (!desktopAnswer) return (await fromDesktop(translation)).answer;
+  if (desktopAnswer.lines || desktopAnswer.lrc.trim()) return desktopAnswer;
   return { lrc: "", translation };
 }
 

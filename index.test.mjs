@@ -505,6 +505,33 @@ test("fixed playlist mapping preserves ownership across lists and detail", async
   }
 });
 
+test("cloud tags replace missing online lyrics but never override valid web lyrics", async () => {
+  for (const web of ["", "[00:00]暂无歌词", "valid", "error"]) {
+    let payload;
+    const { plugin } = await setup(async (url, init) => {
+      if (url.includes("/cloud/lyric/get")) {
+        payload = decode(init.body).data;
+        return response(web === "error" ? { code: 500 } :
+          { code: 200, lrc: "[00:01]内嵌", tlyric: { lyric: "embedded" } });
+      }
+      if (url.includes("/eapi/")) return response({ code: 200, lrc: { lyric: "[00:00]纯音乐，请欣赏" } });
+      return response({ code: 200, uncollected: web === "error", lrc: { lyric: web } });
+    }, { cookies: { MUSIC_U: "synthetic-session" }, profile: { id: "42" } });
+    const answer = await plugin.lyrics({ id: "77" });
+    if (web === "valid") {
+      assert.equal(payload, undefined);
+      assert.equal(answer.lrc, web);
+      continue;
+    }
+    assert.equal(payload.userId, "42");
+    assert.equal(payload.songId, "77");
+    assert.equal(payload.lv, -1);
+    assert.equal(payload.kv, -1);
+    assert.deepEqual(answer, web === "error" ? { lrc: web, translation: "" } :
+      { lrc: "[00:01]内嵌", translation: "embedded" });
+  }
+});
+
 // Word-timed lyrics come only from the desktop endpoint, and only signed in.
 test("lyrics return word-timed lines for a signed-in listener without touching the web endpoint", async () => {
   let sawWeb = false;
