@@ -6,8 +6,11 @@
   "main": "index.js",
   "playback": "stream",
   "permissions": {
-    "network": ["music.163.com", "interfacepc.music.163.com"]
+    "network": ["music.163.com", "interfacepc.music.163.com", "clientlog.music.163.com"]
   },
+  "settings": [
+    { "key": "scrobble", "type": "boolean", "label": "上报听歌记录", "help": "登录后，在播完或切歌时向网易云发送歌曲 ID 和收听时长。需要支持 scrobble 的宿主。" }
+  ],
   "navigation": [
     { "title": "发现音乐", "builtin": "home" },
     { "title": "私人漫游", "builtin": "stations" },

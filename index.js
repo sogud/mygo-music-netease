@@ -150,8 +150,10 @@ async function request(path, params = {}, options = {}) {
   const init = { headers, redirect: "error" };
   if (options.eapi) {
     const now = Date.now();
+    const clientLog = path === "/api/feedback/weblog";
     const header = {
       ...EAPI_CLIENT,
+      ...(clientLog ? { os: "osx", osver: "15.5", appver: "3.1.10.5100" } : {}),
       deviceId: deviceID(),
       mobilename: "",
       buildver: String(Math.floor(now / 1000)),
@@ -162,11 +164,12 @@ async function request(path, params = {}, options = {}) {
     const text = JSON.stringify({ ...params, header, e_r: false });
     const digest = host.crypto.md5(`nobody${path}use${text}md5forencrypt`);
     const encrypted = host.crypto.aesEcbEncrypt(EAPI_KEY, `${path}-36cd479b6b5-${text}-36cd479b6b5-${digest}`);
-    url = EAPI + path.replace(/^\/api\//, "/eapi/");
+    const origin = clientLog ? "https://clientlog.music.163.com" : EAPI;
+    url = origin + path.replace(/^\/api\//, "/eapi/");
     init.method = "POST";
     init.body = `params=${encrypted.toUpperCase()}`;
     headers["Content-Type"] = "application/x-www-form-urlencoded";
-    headers["User-Agent"] = EAPI_UA;
+    headers["User-Agent"] = clientLog ? UA : EAPI_UA;
     headers.Cookie = Object.keys(header).map((key) => `${encodeURIComponent(key)}=${encodeURIComponent(header[key])}`).join("; ");
   } else {
     url = SITE + path;
@@ -182,7 +185,7 @@ async function request(path, params = {}, options = {}) {
     if (cookie) headers.Cookie = cookie;
   }
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 12000);
+  const timer = setTimeout(() => controller.abort(), options.timeout ?? 12000);
   init.signal = controller.signal;
   let response, body;
   try {
@@ -919,6 +922,37 @@ export async function lyrics({ id }) {
   if (desktopError) throw desktopError;
   if (!desktopAnswer) return fromDesktop(translation);
   return { lrc: "", translation };
+}
+
+// Only the host knows what was heard. A stream request can be a download
+// or prefetch, and a cached play may not request a stream at all.
+export async function scrobble({ id, listened, completed }) {
+  if (host.setting("scrobble") !== "true" || !Number.isSafeInteger(listened) || listened < 1000) return;
+  const activeSession = currentSession();
+  if (!activeSession.cookies.MUSIC_U) return;
+  const track = trackIdentity(id);
+  if (track.program) return;
+  const generation = epoch;
+  const song = { id: track.audio, type: "song", mainsite: "1", mainsiteWeb: "1" };
+  const logs = [
+    { action: "startplay", json: song },
+    { action: "play", json: { ...song, time: Math.floor(listened / 1000),
+      end: completed ? "playend" : "interrupt", download: 0 } },
+  ];
+  // Send each event separately. A rejected start must not lose the listening
+  // time, but switching accounts or disabling reports cancels the second event.
+  let failure;
+  for (const log of logs) {
+    if (activeSession !== session || generation !== epoch || host.setting("scrobble") !== "true") return;
+    try {
+      await eapi("/api/feedback/weblog", { logs: JSON.stringify([log]) },
+        { session: activeSession, keepSession: true, timeout: 9000 });
+    } catch (error) {
+      if (error.code === "signIn") throw error;
+      failure = error;
+    }
+  }
+  if (failure) throw failure;
 }
 
 export async function stream({ id, quality = "high" }) {

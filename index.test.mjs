@@ -27,6 +27,64 @@ async function setup(handler, savedSession) {
   return { plugin, storage, prompts, storageReads };
 }
 
+test("scrobble sends whole seconds only for opted-in signed-in songs", async () => {
+  const calls = [];
+  const handler = async (url, init) => {
+    calls.push({ url, ...decode(init.body) });
+    return response({ code: 200 });
+  };
+  const play = { id: "42", duration: 90000, listened: 13456, completed: false };
+  const guest = await setup(handler);
+  globalThis.host.setting = () => "true";
+  await guest.plugin.scrobble(play);
+  const { plugin } = await setup(handler, { cookies: { MUSIC_U: "synthetic-session" } });
+  for (const setting of ["", "false"]) {
+    globalThis.host.setting = () => setting;
+    await plugin.scrobble(play);
+  }
+  globalThis.host.setting = key => key === "scrobble" ? "true" : "";
+  await plugin.scrobble({ ...play, id: "program:12:42" });
+  for (const listened of [999, -1, NaN, undefined]) await plugin.scrobble({ ...play, listened });
+  assert.equal(calls.length, 0);
+  await plugin.scrobble(play);
+  await plugin.scrobble({ ...play, completed: true, listened: 90000 });
+  assert.equal(calls.length, 4);
+  for (const [i, call] of calls.entries()) {
+    assert.equal(call.url, "https://clientlog.music.163.com/eapi/feedback/weblog");
+    assert.equal(call.path, "/api/feedback/weblog");
+    assert.equal(call.data.header.MUSIC_U, "synthetic-session");
+    const logs = JSON.parse(call.data.logs);
+    assert.deepEqual(logs.map(log => log.action), [i % 2 ? "play" : "startplay"]);
+    assert.equal(call.data.header.os, "osx");
+    assert.equal(logs[0].json.id, "42");
+    if (i % 2) {
+      assert.equal(logs[0].json.time, i === 3 ? 90 : 13);
+      assert.equal(logs[0].json.end, i === 3 ? "playend" : "interrupt");
+    }
+  }
+});
+
+test("scrobble continues after a start failure but stops on sign-out or opt-out", async () => {
+  for (const mode of ["failure", "signOut", "disable", "expired"]) {
+    const actions = [];
+    let enabled = "true";
+    const { plugin } = await setup(async (url, init) => {
+      const [log] = JSON.parse(decode(init.body).data.logs);
+      actions.push(log.action);
+      if (mode === "signOut") plugin.signOut();
+      if (mode === "disable") enabled = "false";
+      if (mode === "expired") return response({ code: 301 });
+      return response({ code: mode === "failure" && log.action === "startplay" ? 500 : 200 });
+    }, { cookies: { MUSIC_U: "test" } });
+    globalThis.host.setting = () => enabled;
+    const result = plugin.scrobble({ id: "7", listened: 2000 });
+    if (mode === "failure") await assert.rejects(result, /500/);
+    else if (mode === "expired") await assert.rejects(result, { code: "signIn" });
+    else await result;
+    assert.deepEqual(actions, mode === "failure" ? ["startplay", "play"] : ["startplay"]);
+  }
+});
+
 function decode(body) {
   const encrypted = new URLSearchParams(body).get("params");
   const c = createDecipheriv("aes-128-ecb", "e82ckenh8dichen8", null);
